@@ -140,10 +140,10 @@ run_test "Shakes are ignored while a game owns the pointer" bash -c "
   grep -q 'xwayland' '$PLUGIN_DIR/scripts/wiggle-monitor.c'
 "
 
-run_test "HIDDEN waits for the native cursor to disappear" bash -c "
-  grep -q 'HW_CURSOR' '$PLUGIN_DIR/scripts/wiggle-monitor.c' &&
-  grep -q 'HIDE_APPLY_TIMEOUT_MS' '$PLUGIN_DIR/scripts/wiggle-monitor.c'
-"
+# Runs the bundled helper against a fake Hyprland socket: hardware and
+# software cursors, a hide that never lands, and a refused hide.
+run_test "HIDDEN waits until the native cursor is gone" \
+  python3 "$TEST_DIR/test-cursor-hide.py" "$PLUGIN_DIR/scripts/wiggle-monitor"
 
 run_test "Proxy outlives Hyprland's cursor visibility tick" bash -c "
   grep -q 'proxyReleaseDelayMs: 550' '$PLUGIN_DIR/Wiggle.qml' &&

@@ -34,8 +34,10 @@ Item {
   readonly property int deflateDurationMs: 240
   readonly property int deflateTimeoutMs: 900
   readonly property int failsafeTimeoutMs: 5000
-  // HIDDEN is only sent once the native cursor is really gone. That takes up
-  // to one 500ms Hyprland cursor tick, and the helper gives up after 600ms.
+  // HIDDEN is only sent once the native cursor is really gone, which takes up
+  // to one 500ms Hyprland cursor tick. A hardware cursor is watched until it
+  // goes; one still drawn after 600ms is HIDE_FAILED. A software cursor gives
+  // no sign, so the helper waits the whole 600ms before HIDDEN.
   readonly property int cursorHandoffTimeoutMs: 900
   readonly property int renderGraceMs: 20
   // Hyprland applies cursor:invisible from a 500ms ticker, so the native

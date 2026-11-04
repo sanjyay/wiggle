@@ -198,24 +198,41 @@ static const char *query_monitors(void) {
     return hypr_request("j/monitors", response, sizeof(response)) ? response : NULL;
 }
 
+typedef enum {
+    CURSOR_UNKNOWN,    // Hyprland didn't answer
+    CURSOR_NONE,       // Nothing drawn, e.g. a game cleared the cursor image
+    CURSOR_HARDWARE,
+    CURSOR_SOFTWARE,
+} CursorDraw;
+
 /*
- * Monitors list HW_CURSOR under tearingBlockedBy while a hardware cursor is
- * actually on screen. Unlike the cursor:invisible option, which Hyprland only
- * applies on its 500 ms cursor tick, this follows what is really drawn.
+ * How Hyprland draws the cursor, from its monitors. HW_CURSOR (under
+ * tearingBlockedBy) is listed only while a hardware cursor is really on
+ * screen, so it disappears as soon as cursor:invisible is applied on the
+ * 500 ms cursor tick. SW (under directScanoutBlockedBy) means software
+ * cursors, and it stays listed once the cursor is hidden: cursor:invisible
+ * itself takes a software lock. A software cursor's disappearance can't be
+ * observed over IPC.
  */
-static bool hardware_cursor_visible(void) {
+static CursorDraw cursor_draw(void) {
     const char *monitors = query_monitors();
-    return monitors && strstr(monitors, "\"HW_CURSOR\"");
+    if (!monitors) return CURSOR_UNKNOWN;
+    if (strstr(monitors, "\"HW_CURSOR\"")) return CURSOR_HARDWARE;
+    if (strstr(monitors, "\"SW\"")) return CURSOR_SOFTWARE;
+    return CURSOR_NONE;
+}
+
+static bool hardware_cursor_visible(void) {
+    return cursor_draw() == CURSOR_HARDWARE;
 }
 
 /*
  * Whether Hyprland draws a cursor at all. Games hide it by not setting a
- * cursor image, which also clears HW_CURSOR. With software cursors (SW under
- * directScanoutBlockedBy) this can't be told, so the cursor counts as drawn.
+ * cursor image, which also clears HW_CURSOR. With software cursors this
+ * can't be told, so the cursor counts as drawn.
  */
 static bool cursor_drawn(void) {
-    const char *monitors = query_monitors();
-    return !monitors || strstr(monitors, "\"HW_CURSOR\"") || strstr(monitors, "\"SW\"");
+    return cursor_draw() != CURSOR_NONE;
 }
 
 /*
@@ -618,6 +635,7 @@ int main(int argc, char *argv[]) {
     int last_pos_x = INT_MIN;
     int last_pos_y = INT_MIN;
     bool hide_pending = false;
+    bool hide_confirmable = false;
     int64_t hide_deadline = 0;
     int64_t next_hide_check = 0;
     int64_t next_travel_sample = 0;
@@ -640,6 +658,10 @@ int main(int argc, char *argv[]) {
         int64_t poll_ts = now_ms();
         if (poll_ts < track_until || compositor_cursor_hidden)
             timeout = next_track > poll_ts ? (int)(next_track - poll_ts) : 0;
+        if (hide_pending) {
+            int hide_wait = next_hide_check > poll_ts ? (int)(next_hide_check - poll_ts) : 0;
+            if (timeout < 0 || hide_wait < timeout) timeout = hide_wait;
+        }
 
         int ret = poll(pfds, total_pfds, timeout);
 
@@ -669,17 +691,24 @@ int main(int argc, char *argv[]) {
                     if (strcmp(command, "HIDE") == 0) {
                         /* Track conservatively until SHOW is positively acknowledged. */
                         compositor_cursor_hidden = true;
-                        bool was_visible = hardware_cursor_visible();
+                        CursorDraw before = cursor_draw();
                         if (!set_compositor_cursor_invisible(true)) {
                             printf("HIDE_FAILED\n");
-                        } else if (was_visible) {
-                            /* Confirm once the cursor is really gone, see below */
-                            hide_pending = true;
-                            hide_deadline = now_ms() + HIDE_APPLY_TIMEOUT_MS;
-                        } else {
+                            fflush(stdout);
+                        } else if (before == CURSOR_NONE) {
                             printf("HIDDEN\n");
+                            fflush(stdout);
+                        } else {
+                            /*
+                             * Answered below: a hardware cursor once HW_CURSOR
+                             * is gone, a software (or unknown) one once the
+                             * cursor tick has surely run.
+                             */
+                            hide_pending = true;
+                            hide_confirmable = before == CURSOR_HARDWARE;
+                            hide_deadline = now_ms() + HIDE_APPLY_TIMEOUT_MS;
+                            next_hide_check = 0;
                         }
-                        fflush(stdout);
                     } else if (strcmp(command, "SHOW") == 0) {
                         hide_pending = false;
                         bool shown = set_compositor_cursor_invisible(false);
@@ -821,15 +850,23 @@ int main(int argc, char *argv[]) {
 
         /*
          * The shell keeps the proxy at 1x until HIDDEN arrives, so it never
-         * grows while the small native cursor is still drawn on top.
+         * grows while the small native cursor is still drawn on top. A
+         * hardware cursor still drawn at the deadline was not hidden: the
+         * shell gets HIDE_FAILED and restores the cursor instead of growing.
+         * A software cursor gives no sign, so HIDDEN waits out the tick.
          */
         if (hide_pending && ts >= next_hide_check) {
-            if (ts >= hide_deadline || !hardware_cursor_visible()) {
+            const char *answer = NULL;
+            if (hide_confirmable && !hardware_cursor_visible())
+                answer = "HIDDEN";
+            else if (ts >= hide_deadline)
+                answer = hide_confirmable ? "HIDE_FAILED" : "HIDDEN";
+            if (answer) {
                 hide_pending = false;
-                printf("HIDDEN\n");
+                printf("%s\n", answer);
                 fflush(stdout);
             }
-            next_hide_check = ts + HIDE_CHECK_INTERVAL_MS;
+            next_hide_check = ts + (hide_confirmable ? HIDE_CHECK_INTERVAL_MS : hide_deadline - ts);
         }
     }
 
