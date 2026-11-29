@@ -56,6 +56,9 @@ run_test "Monitor discovers mouse devices" bash -c "
   timeout 1 '$PLUGIN_DIR/scripts/wiggle-monitor' 2>&1 | grep -q 'ready'
 "
 
+run_test "Shake detection without readable input devices" \
+  python3 "$TEST_DIR/test-pointer-fallback.py" "$PLUGIN_DIR/scripts/wiggle-monitor"
+
 # ── 4. Manifest validation ──
 run_test "Manifest is valid JSON" python3 -c "
 import json, sys

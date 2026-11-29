@@ -40,6 +40,8 @@
 #define MIN_DIAGONAL_COUNTS     40.0
 #define MAX_HISTORY_POINTS      512
 #define MAX_DEVICES             16
+#define FALLBACK_INTERVAL_MS    16     // At most 63 idle queries/sec
+#define FALLBACK_MAX_GAP_MS     100    // Do not connect samples across an IPC stall
 #define TRACK_INTERVAL_MS       4      // Faster than common 60-240 Hz displays
 #define TRACK_ACTIVE_WINDOW_MS  2500
 #define TRACK_AFTER_SHOW_MS     600    // Outlasts the shell's 1x proxy release delay
@@ -217,13 +219,21 @@ typedef enum {
 static CursorDraw cursor_draw(void) {
     const char *monitors = query_monitors();
     if (!monitors) return CURSOR_UNKNOWN;
+    const char *start = monitors + strspn(monitors, " \t\r\n");
+    size_t end = strlen(start);
+    while (end && strchr(" \t\r\n", start[end - 1]))
+        end--;
+    if (end < 2 || start[0] != '[' || start[end - 1] != ']')
+        return CURSOR_UNKNOWN;
     if (strstr(monitors, "\"HW_CURSOR\"")) return CURSOR_HARDWARE;
     if (strstr(monitors, "\"SW\"")) return CURSOR_SOFTWARE;
+    const char *hardware = strstr(monitors, "\"hardwareCursorsInUse\"");
+    if (hardware) {
+        const char *value = strchr(hardware, ':');
+        if (value && strncmp(value + 1 + strspn(value + 1, " \t\r\n"), "false", 5) == 0)
+            return CURSOR_SOFTWARE;
+    }
     return CURSOR_NONE;
-}
-
-static bool hardware_cursor_visible(void) {
-    return cursor_draw() == CURSOR_HARDWARE;
 }
 
 /*
@@ -398,8 +408,8 @@ static double travel_extent(const PointerTravel *travel, int64_t ts) {
  * the window is fullscreen. While the proxy is up we hide the cursor
  * ourselves, so the drawn-cursor check only applies to the first shake.
  */
-static const char *shake_rejection(int64_t ts, bool proxy_engaged) {
-    if (travel_extent(&g_travel, ts) < MIN_POINTER_TRAVEL_PX) return "pointer did not move";
+static const char *shake_rejection(int64_t ts, bool proxy_engaged, bool from_cursor_positions) {
+    if (!from_cursor_positions && travel_extent(&g_travel, ts) < MIN_POINTER_TRAVEL_PX) return "pointer did not move";
     if (!proxy_engaged && !cursor_drawn()) return "cursor is hidden";
     if (focused_window_is_game()) return "focused window is a fullscreen XWayland game";
     return NULL;
@@ -610,10 +620,6 @@ int main(int argc, char *argv[]) {
         discover_all_mice(devices, pfds, &active_count);
     }
 
-    if (active_count == 0) {
-        fprintf(stderr, "wiggle-monitor: no mouse devices found on startup, waiting for devices...\n");
-    }
-
     // Setup inotify for hotplug device discovery in /dev/input
     int inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inotify_fd >= 0) {
@@ -632,6 +638,10 @@ int main(int argc, char *argv[]) {
     int64_t track_until = 0;
     int64_t next_track = 0;
     bool compositor_cursor_hidden = false;
+    int64_t next_sample = 0;
+    int64_t previous_sample = 0;
+    int sample_x = 0, sample_y = 0;
+    bool using_fallback = false;
     int last_pos_x = INT_MIN;
     int last_pos_y = INT_MIN;
     bool hide_pending = false;
@@ -661,6 +671,12 @@ int main(int argc, char *argv[]) {
         if (hide_pending) {
             int hide_wait = next_hide_check > poll_ts ? (int)(next_hide_check - poll_ts) : 0;
             if (timeout < 0 || hide_wait < timeout) timeout = hide_wait;
+        }
+
+        if (active_count == 0) {
+            int sample_wait = next_sample > poll_ts ? (int)(next_sample - poll_ts) : 0;
+            if (timeout < 0 || sample_wait < timeout)
+                timeout = sample_wait;
         }
 
         int ret = poll(pfds, total_pfds, timeout);
@@ -695,14 +711,10 @@ int main(int argc, char *argv[]) {
                         if (!set_compositor_cursor_invisible(true)) {
                             printf("HIDE_FAILED\n");
                             fflush(stdout);
-                        } else if (before == CURSOR_NONE) {
-                            printf("HIDDEN\n");
-                            fflush(stdout);
                         } else {
                             /*
-                             * Answered below: a hardware cursor once HW_CURSOR
-                             * is gone, a software (or unknown) one once the
-                             * cursor tick has surely run.
+                             * Missing flags do not prove the cursor is hidden.
+                             * Only observed hardware disappearance can finish early.
                              */
                             hide_pending = true;
                             hide_confirmable = before == CURSOR_HARDWARE;
@@ -732,6 +744,12 @@ int main(int argc, char *argv[]) {
             while (read(inotify_fd, inotify_buf, sizeof(inotify_buf)) > 0)
                 ;
             discover_all_mice(devices, pfds, &active_count);
+        }
+
+        if (active_count > 0 && using_fallback) {
+            detector_init(&g_detector);
+            g_travel = (PointerTravel){0};
+            using_fallback = false;
         }
 
         for (int d = active_count - 1; d >= 0; d--) {
@@ -786,7 +804,7 @@ int main(int argc, char *argv[]) {
                             travel_add(&g_travel, cur_x, cur_y, ts);
 
                             const char *rejection = shake_rejection(
-                                ts, compositor_cursor_hidden || ts < track_until);
+                                ts, compositor_cursor_hidden || ts < track_until, false);
                             if (rejection) {
                                 if (ts - last_ignored_log >= IGNORED_LOG_INTERVAL_MS) {
                                     fprintf(stderr, "wiggle-monitor: ignored shake, %s\n", rejection);
@@ -834,18 +852,63 @@ int main(int argc, char *argv[]) {
          * movement, leaving the proxy short of the real pointer.
          */
         ts = now_ms();
+        bool fallback = active_count == 0;
+        if (fallback != using_fallback) {
+            detector_init(&g_detector);
+            g_travel = (PointerTravel){0};
+            previous_sample = 0;
+            next_sample = 0;
+            using_fallback = fallback;
+            if (fallback)
+                fprintf(stderr, "wiggle-monitor: no readable pointer devices; sampling Hyprland cursor position\n");
+        }
 
-        if (!handoff_pending && (ts < track_until || compositor_cursor_hidden) &&
-            ts >= next_track) {
+        bool track = ts < track_until || compositor_cursor_hidden;
+        bool sample_due = fallback && ts >= next_sample;
+        if (!handoff_pending && (sample_due || (track && ts >= next_track))) {
             int cur_x, cur_y;
-            if (query_compositor_cursor(&cur_x, &cur_y) &&
-                (cur_x != last_pos_x || cur_y != last_pos_y)) {
+            bool valid = query_compositor_cursor(&cur_x, &cur_y);
+            ts = now_ms();
+            bool shake = false;
+            if (sample_due) {
+                next_sample = ts + FALLBACK_INTERVAL_MS;
+                if (!valid || !previous_sample || ts - previous_sample > FALLBACK_MAX_GAP_MS) {
+                    detector_init(&g_detector);
+                    g_travel = (PointerTravel){0};
+                } else if (cur_x != sample_x || cur_y != sample_y)
+                    shake = detector_update(&g_detector, (double)cur_x - sample_x,
+                                            (double)cur_y - sample_y, ts);
+                previous_sample = valid ? ts : 0;
+                if (valid) {
+                    sample_x = cur_x;
+                    sample_y = cur_y;
+                }
+            }
+
+            if (shake) {
+                const char *rejection = shake_rejection(ts, track, true);
+                if (rejection) {
+                    if (ts - last_ignored_log >= IGNORED_LOG_INTERVAL_MS) {
+                        fprintf(stderr, "wiggle-monitor: ignored shake, %s\n", rejection);
+                        last_ignored_log = ts;
+                    }
+                    shake = false;
+                }
+            }
+
+            if (shake) {
+                printf("SHAKE %d %d\n", cur_x, cur_y);
+                track_until = ts + TRACK_ACTIVE_WINDOW_MS;
+            } else if (valid && track && (cur_x != last_pos_x || cur_y != last_pos_y)) {
                 printf("POS %d %d\n", cur_x, cur_y);
-                fflush(stdout);
+            }
+
+            if (valid && (shake || track)) {
                 last_pos_x = cur_x;
                 last_pos_y = cur_y;
             }
-            next_track = ts + TRACK_INTERVAL_MS;
+            if (track || shake)
+                next_track = ts + TRACK_INTERVAL_MS;
         }
 
         /*
@@ -857,7 +920,8 @@ int main(int argc, char *argv[]) {
          */
         if (hide_pending && ts >= next_hide_check) {
             const char *answer = NULL;
-            if (hide_confirmable && !hardware_cursor_visible())
+            CursorDraw current = hide_confirmable ? cursor_draw() : CURSOR_UNKNOWN;
+            if (hide_confirmable && current != CURSOR_UNKNOWN && current != CURSOR_HARDWARE)
                 answer = "HIDDEN";
             else if (ts >= hide_deadline)
                 answer = hide_confirmable ? "HIDE_FAILED" : "HIDDEN";

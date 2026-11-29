@@ -139,10 +139,13 @@ def main():
     check("no answer about monitors: HIDDEN only after the cursor tick", got, "HIDDEN", took, t - 0.05, t + 0.4)
 
     got, took = hide(helper, lambda since: monitors())
-    check("no cursor drawn: HIDDEN at once", got, "HIDDEN", took, 0, 0.15)
+    check("no cursor flags: wait for the cursor tick", got, "HIDDEN", took, t - 0.05, t + 0.4)
 
     got, took = hide(helper, hardware_until(0), eval_ok=False)
     check("cursor:invisible refused: HIDE_FAILED at once", got, "HIDE_FAILED", took, 0, 0.15)
+
+    got, took = hide(helper, lambda since: monitors(tearing=["HW_CURSOR"]) if since is None else "")
+    check("failed hardware visibility query: HIDE_FAILED", got, "HIDE_FAILED", took, t - 0.05, t + 0.4)
 
     sys.exit(1 if failures else 0)
 

@@ -6,13 +6,13 @@ Wiggle implements a minimal-privilege architecture for cursor magnification:
 
 1. **Input Minimization & Permissions:**
    - `scripts/wiggle-monitor` opens only mice reporting `EV_REL` with axes `REL_X` and `REL_Y`, and touchpads reporting `ABS_X`/`ABS_Y` with `BTN_TOOL_FINGER` (the udev `ID_INPUT_TOUCHPAD` rule).
-   - Access to `/dev/input/event*` (`0660 root:input`) is provided by standard Omarchy Quattro user provisioning (`input` supplementary group membership created at install time via `install/hardware/input-group.sh` and `bin/omarchy-provision-owner`).
+   - If no pointer event nodes are readable, Wiggle samples cursor position through Hyprland's local command socket. No group membership, permission change, or elevation is needed.
    - Touchscreens (`INPUT_PROP_DIRECT`), tablets and pens are rejected. Composite receiver nodes may also advertise keyboard capabilities, but all `EV_KEY` events from mice are discarded without inspection.
    - From mice, all `EV_KEY` (mouse buttons and keys), `EV_ABS`, and `EV_MSC` events are discarded immediately upon reception. From touchpads, only `ABS_X`/`ABS_Y`, `BTN_TOUCH` and the `BTN_TOOL_*` finger-count codes are read, and only single-finger motion reaches the shake detector.
    - Input grabbing (`EVIOCGRAB`) and virtual device creation (`uinput`) are never used by the monitor.
 
 2. **Pointer Position Privacy:**
-   - Absolute cursor coordinates are queried from local Hyprland IPC at most 20 times per second while the pointer moves, when a shake is detected, and while the locator proxy may need to track the pointer. The motion samples cover the last second only and are used to ignore shakes while the pointer is locked.
+   - Cursor coordinates are sampled through local Hyprland IPC for proxy tracking, shake detection without raw pointer access, and rejection of motion while the pointer is locked.
    - Coordinates reside strictly in volatile memory and are never written to disk, logged in production, or transmitted over network.
 
 3. **No Network Access:**
