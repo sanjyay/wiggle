@@ -40,6 +40,8 @@
 #define MIN_DIAGONAL_COUNTS     40.0
 #define MAX_HISTORY_POINTS      512
 #define MAX_DEVICES             16
+#define FALLBACK_INTERVAL_MS    16     // At most 63 idle queries/sec
+#define FALLBACK_MAX_GAP_MS     100    // Do not connect samples across an IPC stall
 #define TRACK_INTERVAL_MS       4      // Faster than common 60-240 Hz displays
 #define TRACK_ACTIVE_WINDOW_MS  2500
 #define TRACK_AFTER_SHOW_MS     600    // Outlasts the shell's 1x proxy release delay
@@ -522,10 +524,6 @@ int main(int argc, char *argv[]) {
         discover_all_mice(devices, pfds, &active_count);
     }
 
-    if (active_count == 0) {
-        fprintf(stderr, "wiggle-monitor: no mouse devices found on startup, waiting for devices...\n");
-    }
-
     // Setup inotify for hotplug device discovery in /dev/input
     int inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (inotify_fd >= 0) {
@@ -544,6 +542,10 @@ int main(int argc, char *argv[]) {
     int64_t track_until = 0;
     int64_t next_track = 0;
     bool compositor_cursor_hidden = false;
+    int64_t next_sample = 0;
+    int64_t previous_sample = 0;
+    int sample_x = 0, sample_y = 0;
+    bool using_fallback = false;
     int last_pos_x = INT_MIN;
     int last_pos_y = INT_MIN;
 
@@ -564,6 +566,12 @@ int main(int argc, char *argv[]) {
         int64_t poll_ts = now_ms();
         if (poll_ts < track_until || compositor_cursor_hidden)
             timeout = next_track > poll_ts ? (int)(next_track - poll_ts) : 0;
+
+        if (active_count == 0) {
+            int sample_wait = next_sample > poll_ts ? (int)(next_sample - poll_ts) : 0;
+            if (timeout < 0 || sample_wait < timeout)
+                timeout = sample_wait;
+        }
 
         int ret = poll(pfds, total_pfds, timeout);
 
@@ -701,17 +709,50 @@ int main(int argc, char *argv[]) {
          * movement, leaving the proxy short of the real pointer.
          */
         ts = now_ms();
-        if (!handoff_pending && (ts < track_until || compositor_cursor_hidden) &&
-            ts >= next_track) {
+        bool fallback = active_count == 0;
+        if (fallback != using_fallback) {
+            detector_init(&g_detector);
+            previous_sample = 0;
+            next_sample = 0;
+            using_fallback = fallback;
+            if (fallback)
+                fprintf(stderr, "wiggle-monitor: no readable pointer devices; sampling Hyprland cursor position\n");
+        }
+
+        bool track = ts < track_until || compositor_cursor_hidden;
+        bool sample_due = fallback && ts >= next_sample;
+        if (!handoff_pending && (sample_due || (track && ts >= next_track))) {
             int cur_x, cur_y;
-            if (query_compositor_cursor(&cur_x, &cur_y) &&
-                (cur_x != last_pos_x || cur_y != last_pos_y)) {
+            bool valid = query_compositor_cursor(&cur_x, &cur_y);
+            ts = now_ms();
+            bool shake = false;
+            if (sample_due) {
+                next_sample = ts + FALLBACK_INTERVAL_MS;
+                if (!valid || !previous_sample || ts - previous_sample > FALLBACK_MAX_GAP_MS)
+                    detector_init(&g_detector);
+                else if (cur_x != sample_x || cur_y != sample_y)
+                    shake = detector_update(&g_detector, (double)cur_x - sample_x,
+                                            (double)cur_y - sample_y, ts);
+                previous_sample = valid ? ts : 0;
+                if (valid) {
+                    sample_x = cur_x;
+                    sample_y = cur_y;
+                }
+            }
+
+            if (shake) {
+                printf("SHAKE %d %d\n", cur_x, cur_y);
+                track_until = ts + TRACK_ACTIVE_WINDOW_MS;
+            } else if (valid && track && (cur_x != last_pos_x || cur_y != last_pos_y)) {
                 printf("POS %d %d\n", cur_x, cur_y);
-                fflush(stdout);
+            }
+
+            if (valid && (shake || track)) {
                 last_pos_x = cur_x;
                 last_pos_y = cur_y;
             }
-            next_track = ts + TRACK_INTERVAL_MS;
+            if (track || shake)
+                next_track = ts + TRACK_INTERVAL_MS;
         }
     }
 
