@@ -136,6 +136,18 @@ run_test "Cursor restoration remains visible on acknowledgement failure" bash -c
   awk '/Component.onDestruction:/{seen=1} seen && /restoreState\(\)/{restore=NR} seen && /stopMonitor\(\)/{stop=NR; exit} END{exit !(restore && stop && restore < stop)}' '$PLUGIN_DIR/Wiggle.qml'
 "
 
+run_test "Shakes are ignored while a game owns the pointer" bash -c "
+  grep -q 'travel_extent(&g_travel, ts) < MIN_POINTER_TRAVEL_PX' '$PLUGIN_DIR/scripts/wiggle-monitor.c' &&
+  grep -q '!proxy_engaged && !cursor_drawn()' '$PLUGIN_DIR/scripts/wiggle-monitor.c' &&
+  grep -q 'if (focused_window_is_game())' '$PLUGIN_DIR/scripts/wiggle-monitor.c' &&
+  grep -q 'xwayland' '$PLUGIN_DIR/scripts/wiggle-monitor.c'
+"
+
+# Runs the bundled helper against a fake Hyprland socket: hardware and
+# software cursors, a hide that never lands, and a refused hide.
+run_test "HIDDEN waits until the native cursor is gone" \
+  python3 "$TEST_DIR/test-cursor-hide.py" "$PLUGIN_DIR/scripts/wiggle-monitor"
+
 run_test "Proxy outlives Hyprland's cursor visibility tick" bash -c "
   grep -q 'proxyReleaseDelayMs: 550' '$PLUGIN_DIR/Wiggle.qml' &&
   grep -q 'proxyReleaseTimer.restart()' '$PLUGIN_DIR/Wiggle.qml' &&

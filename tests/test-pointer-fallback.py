@@ -6,7 +6,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 
 with tempfile.TemporaryDirectory(prefix="wiggle-") as runtime, socket.socket(socket.AF_UNIX) as server:
@@ -23,13 +22,21 @@ with tempfile.TemporaryDirectory(prefix="wiggle-") as runtime, socket.socket(soc
     samples = [(x, 400) for x in [500] * 5 + list(range(500, 721, 20)) + [720] * 70]
     samples += [(x, 420) for x in [620, 720] * 8]
     try:
-        for x, y in samples:
+        points = iter(samples)
+        while True:
             with server.accept()[0] as connection:
                 request = connection.recv(256)
-                assert request == b"j/cursorpos", request
-                connection.sendall(json.dumps({"x": x, "y": y}).encode())
-        # Give the helper time to consume the final reply before sending SIGTERM.
-        time.sleep(0.01)
+                if request == b"j/monitors":
+                    connection.sendall(b'[{"directScanoutBlockedBy":["SW"]}]')
+                elif request == b"j/activewindow":
+                    connection.sendall(b'{}')
+                else:
+                    assert request == b"j/cursorpos", request
+                    point = next(points, None)
+                    if point is None:
+                        break
+                    x, y = point
+                    connection.sendall(json.dumps({"x": x, "y": y}).encode())
     finally:
         helper.terminate()
         try:

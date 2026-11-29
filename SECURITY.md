@@ -12,7 +12,7 @@ Wiggle implements a minimal-privilege architecture for cursor magnification:
    - Input grabbing (`EVIOCGRAB`) and virtual device creation (`uinput`) are never used by the monitor.
 
 2. **Pointer Position Privacy:**
-   - Absolute cursor coordinates are queried from local Hyprland IPC when tracking the locator proxy or detecting shakes without readable pointer devices.
+   - Cursor coordinates are sampled through local Hyprland IPC for proxy tracking, shake detection without raw pointer access, and rejection of motion while the pointer is locked.
    - Coordinates reside strictly in volatile memory and are never written to disk, logged in production, or transmitted over network.
 
 3. **No Network Access:**
